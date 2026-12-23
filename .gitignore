@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.p12
+*.jks
+*.pem
+*.key
+*.keystore
+password.txt
+*.apk
+*.idsig
+work/
+dist/
+.env
+local_settings.json
