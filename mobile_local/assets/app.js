@@ -6,6 +6,7 @@ function el(tag,cls,text){
   if(text!=null)n.textContent=String(text);return n;
 }
 const paths={
+ shield:'M12 2 4 5v6c0 5 3.2 8.6 8 11 4.8-2.4 8-6 8-11V5z',
  control:'M8 12V5a2 2 0 0 1 4 0v6 M12 9a2 2 0 0 1 4 0v3 M16 11a2 2 0 0 1 4 0v4l-2 6H9l-6-7a2 2 0 0 1 3-2l2 2v-2',
  chat:'M21 15a4 4 0 0 1-4 4H9l-6 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z M8 9h8 M8 13h5',
  term:'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2 M6 9l3 3-3 3 M12 15h5',
@@ -51,7 +52,11 @@ function select(id,options,value){
 function field(title,n){const l=el('label','',title);l.htmlFor=n.id;return group('',l,n)}
 function heading(title,action){const h=group('head',el('h2','',title));if(action)h.append(action);return h}
 function hint(text){return el('p','muted',text)}
-function endScroll(){requestAnimationFrame(()=>main.scrollTop=main.scrollHeight)}
+function endScroll(){requestAnimationFrame(()=>{
+  main.scrollTop=main.scrollHeight;
+  const pending=main.querySelector('.local-question:not(.history)');
+  if(pending)main.scrollTop+=Math.min(0,pending.getBoundingClientRect().top-main.getBoundingClientRect().top-4);
+})}
 function copy(text){return rpc('copy',{text}).then(()=>toast('已复制'))}
 function uid(){return Array.from(crypto.getRandomValues(new Uint32Array(4)),x=>x.toString(16).padStart(8,'0')).join('')}
 function date(t){return new Date(t).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}
@@ -85,7 +90,9 @@ function rpc(op,args={},job,chunk){
     if(args.project && args.dev===undefined)args.dev=!!index.projects.find(p=>p.id===args.project)?.dev;
     if(job?.stopped){reject(Error('已停止'));return}
     const id=++counter;if(job)job.request=id;
-    requests.set(id,{resolve,reject,chunk});
+    const questions=op==='tool'&&args.name==='cli'&&args.args?.kind==='claude'&&job?.t?.cli==='claude'
+      ? cliQuestions(job,id) : null;
+    requests.set(id,{resolve,reject,chunk,questions});
     port.postMessage(JSON.stringify({...args,op,id}));
   });
 }
@@ -101,8 +108,9 @@ window.addEventListener('message',e=>{
       else if(tab!=='chat')go('chat');else rpc('home');return;
     }
     const req=requests.get(m.id);if(!req)return;
+    if('question' in m){req.questions?.receive(m.question);return}
     if('chunk' in m){req.chunk?.(m.chunk);return}
-    requests.delete(m.id);
+    requests.delete(m.id);req.questions?.close();
     if(m.error)req.reject(Error(m.error));else req.resolve(m.value);
   };
   boot().catch(e=>main.replaceChildren(heading('工作区未能打开'),hint(e.message),hint('原有记录未被重置。请重启应用或检查系统存储。')));
@@ -118,10 +126,39 @@ function newProject(name,id=uid()){
   const p={id,name,notes:'',tasks:[],cwd:'',timeout:90};
   index.projects.unshift(p);index.current=p.id;newThread(p);return p;
 }
-function persist(chat){return rpc('save',{index,chat}).catch(e=>{
+// A local thread already owns the route, mode, effort, reviewer, CLI timeout and director.
+// Pin the model as well: an API profile can be edited or removed independently.
+function profileIdentity(id) {
+  const src=profile(id);
+  if(!src)return {id,missing:true};
+  return {id,model:src.model,protocol:src.protocol,baseUrl:src.baseUrl};
+}
+function snapshotDraft(t,replace=false){
+  if(!t)return;
+  if(t.cli||!t.draft&&!t.attached){delete t.draftSources;return}
+  if(!t.draftSources||replace)t.draftSources=[t.provider,t.reviewer].filter(Boolean).map(profileIdentity);
+}
+function draftSourceIssue(t){
+  if(t.cli||!t.draft&&!t.attached)return '';
+  for(const old of t.draftSources||[]){
+    const now=profileIdentity(old.id);
+    if(!now.missing&&!old.missing&&old.model===now.model&&old.protocol===now.protocol&&old.baseUrl===now.baseUrl)continue;
+    return '草稿的'+(old.id===t.provider?'主模型':'复核模型')+'「'+(old.model||old.id)+'」来源'+(now.missing?'已移除':'已更改')+'，请重新选择并保存。';
+  }
+  return '';
+}
+function persist(chat){
+  for(const t of index.threads)snapshotDraft(t);
+  return rpc('save',{index,chat}).catch(e=>{
   $('toast').hidden=false;toast('保存失败 · '+e.message);throw e;
 })}
-function saveSoon(){clearTimeout(saveSoon.timer);saveSoon.timer=setTimeout(guard(()=>persist()),220)}
+function saveSoon(){clearTimeout(saveSoon.timer);saveSoon.timer=setTimeout(guard(()=>{saveSoon.timer=0;return persist()}),220)}
+function flushDraft(){
+  if(!index||!saveSoon.timer)return;
+  clearTimeout(saveSoon.timer);saveSoon.timer=0;guard(()=>persist())();
+}
+window.addEventListener('pagehide',flushDraft);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)flushDraft()});
 async function load(id,cache){
   if(!cache.has(id)){
     const data=await rpc('load',{chatId:id})||{id,items:[]};
@@ -135,6 +172,7 @@ async function boot(){
   $('toast').setAttribute('aria-live','polite');
   index=device.index||{schema:1,projects:[],threads:[],default:''};
   if(!index.projects.length){newProject('我的项目');await persist()}
+  for(const t of index.threads)snapshotDraft(t);
   $('project').onclick=projects;
   $('threads').append(icon('clock'));$('threads').onclick=()=>historySheet();
   $('new').append(icon('plus'));$('new').onclick=guard(async()=>{newThread(project());await persist();go('chat')});
@@ -269,7 +307,9 @@ function providerForm(p={}){
     model=input('model',p.model,'填写服务提供的模型 ID'),key=input('key','',p.hasKey?'留空保留现有密钥':'本地服务可留空','password');
   const clear=input('clearKey','','','checkbox'),def=input('default','','','checkbox');def.checked=!profiles.length||index.default===p.id;
   const label=(box,text)=>{const n=el('label');n.append(box,' '+text);return n};
-  const formData=()=>({id:p.id,name:name.value,baseUrl:url.value,protocol:proto.value,model:model.value,key:key.value,clearKey:clear.checked});
+  const formData=()=>{
+    return {id:p.id,name:name.value,baseUrl:url.value,protocol:proto.value,model:model.value,key:key.value,clearKey:clear.checked};
+  };
   const save=btn('保存来源',async()=>{
     ensureIdle(p.id);
     save.disabled=true;
@@ -278,7 +318,9 @@ function providerForm(p={}){
       key.value='';profiles=res.profiles;
       if(def.checked||!index.default)index.default=res.id;
       const current=thread();
-      if(!current.cli&&!profile(current.provider)&&current.title==='新对话'&&!current.preview)current.provider=res.id;
+      if(!current.cli&&!current.provider&&current.title==='新对话'&&!current.preview){
+        current.provider=res.id;snapshotDraft(current,true);
+      }
       await persist();await go(tab);toast('来源已保存');
       if(tab==='chat'&&current.provider!==res.id&&!jobs.has(current.id))conversationSettings(current);
     }finally{save.disabled=false}
@@ -309,7 +351,7 @@ function providerForm(p={}){
   const actions=group('actions',save);
   if(p.id)actions.prepend(btn('移除',()=>confirmAction('移除 '+p.name+'？','同时移除其密钥。历史对话和本机文件保留。',async()=>{
     ensureIdle(p.id);profiles=await rpc('forget',{profileId:p.id});if(index.default===p.id)index.default=profiles[0]?.id||'';
-    for(const t of index.threads){if(t.provider===p.id)t.provider='';if(t.reviewer===p.id)t.reviewer=''}
+    for(const t of index.threads){if(t.draft||t.attached)continue;if(t.provider===p.id)t.provider='';if(t.reviewer===p.id)t.reviewer=''}
     await persist();go(tab);
   },'移除'),'danger'));
   sheet.append(actions);
@@ -368,10 +410,10 @@ function searchFiles(p,base){
     if(data.truncated||data.skipped)result.append(hint('部分文件未检索，已跳过 '+data.skipped+' 项'));
   },'primary')),result);n.focus();
 }
-async function openText(p,path){
+async function openText(p,path,questionPreview=false){
   const serial=viewId;
   if(isImage(path)){
-    const data=await rpc('image',{project:p.id,path});
+    const data=await rpc('image',{project:p.id,path,...(questionPreview===true?{questionPreview:true}:{})});
     if(serial!==viewId)return;
     const preview=el('img','preview');preview.src=data.url;preview.alt=path;
     modal('图片预览',hint(path+' · '+data.width+' × '+data.height),preview,
@@ -422,6 +464,7 @@ function editor(p,base,data,suggested=''){
   if(n.readOnly)sheet.append(hint('仅预览开头 1 Mi 个字符，已禁用覆盖。'));
   if(!data)path.focus();
 }
+let sendProtected=false;
 function compose(placeholder,value,oninput,send,controls,busy=false){
   composer.hidden=false;
   const n=input('prompt',value||'',placeholder,'area');
@@ -433,8 +476,40 @@ function compose(placeholder,value,oninput,send,controls,busy=false){
       n.style.height='auto';n.style.height=Math.min(n.scrollHeight+1,innerHeight*.24)+'px';
     });
   };
-  n.onkeydown=e=>{if(e.key==='Enter'&&e.ctrlKey&&!e.isComposing&&!busy){e.preventDefault();action.click()}};
-  const action=btn('',()=>send(n.value),busy?'danger':'primary',busy?'stop':'up');
+  let composing=false,submitting=false;
+  n.oncompositionstart=()=>composing=true;
+  n.oncompositionend=n.onblur=()=>composing=false;
+  async function submit(shortcut=false){
+    if(!n.isConnected||submitting||composing)return;
+    if(busy)return send(n.value);
+    if(sendProtected&&!shortcut&&tab==='chat'&&n.value.trim()){
+      const original=n.value;
+      return confirmAction('确认发送？','发送保护已开启。确认将当前内容发给所选模型。',()=>{
+        if(n.isConnected&&n.value===original)return submit(true);
+      },'确认发送');
+    }
+    submitting=true;
+    try{await send(n.value)}finally{submitting=false}
+  }
+  n.onkeydown=guard(async e=>{
+    if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229&&!composing&&!busy){
+      e.preventDefault();if(!e.repeat)await submit(true);
+    }
+  });
+  const action=btn('',()=>submit(),busy?'danger':'primary',busy?'stop':'up');
+  if(tab==='chat'){
+    const toggle=btn('',()=>{
+      sendProtected=!sendProtected;paint();
+      toast(sendProtected?'点击发送前会确认，Ctrl/⌘ + Enter 直接发送。':'已关闭发送保护');
+    },'','shield');
+    const paint=()=>{
+      toggle.setAttribute('aria-pressed',String(sendProtected));
+      toggle.title=sendProtected?'关闭临时发送保护':'开启临时发送保护';
+      toggle.querySelector('path').setAttribute('d',paths.shield+(sendProtected?' M8.5 11.5l2.5 2.5 4.5-5':''));
+    };
+    toggle.id='sendGuard';paint();
+    toggle.setAttribute('aria-label','临时发送保护');controls.push(toggle);
+  }
   // Keep the IME from moving the send button between touch and click.
   action.onmousedown=e=>e.preventDefault();
   action.id=busy?'stop':'send';action.ariaLabel=busy?'停止':'发送';
@@ -442,7 +517,7 @@ function compose(placeholder,value,oninput,send,controls,busy=false){
   if(n.value)n.oninput();
 }
 function stopJob(job){
-  job.stopped=true;job.approve?.(false);if(job.request)rpc('cancel',{target:job.request});
+  job.stopped=true;job.approve?.(false);job.resolveQuestion?.(null);if(job.request)rpc('cancel',{target:job.request});
   toast('正在停止');
 }
 function setPrompt(s){const n=$('prompt');n.value=s;n.oninput();n.focus()}

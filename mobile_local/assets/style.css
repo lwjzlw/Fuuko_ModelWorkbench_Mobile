@@ -152,3 +152,20 @@ summary{color:var(--muted);cursor:pointer}
  .welcome{gap:8px}.welcome-mark{display:none}.welcome h1{font-size:18px}
  #sheet{max-height:99%}
 }
+
+#sendGuard {flex:none;width:44px;height:44px;padding:0;display:grid;place-items:center;background:transparent}
+#sendGuard .icon {width:18px;height:18px;padding:5px;box-sizing:content-box;border-radius:9px}
+#sendGuard[aria-pressed=true] .icon {color:var(--accent);background:var(--soft);stroke-width:2}
+.draft-source-warning {color:var(--warn);font-size:13px;overflow-wrap:anywhere}
+
+.local-question {display:grid;gap:8px;min-width:0;margin:12px 0;padding:12px;border:1px solid var(--line-strong);border-radius:16px;background:var(--paper)}
+.local-question p,.local-question .ellipsis {white-space:pre-wrap;overflow-wrap:anywhere;overflow:visible}
+.local-question button {min-height:44px;text-align:left}
+.local-question .local-choice {background:var(--soft);justify-content:flex-start}
+.local-question .local-choice[aria-pressed=true] {background:var(--tint);color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.local-question .local-choice[aria-pressed=true]::before {content:'✓'}
+.local-question .local-question-file {justify-content:flex-start;font-size:13px}
+
+.local-question .local-choice:has(small) {display:grid;grid-template-columns:auto 1fr;gap:3px 8px}
+.local-question .local-choice:has(small) span,.local-question .local-choice small {grid-column:2;white-space:pre-wrap;overflow-wrap:anywhere}
+.local-question .local-choice small {font-weight:400}

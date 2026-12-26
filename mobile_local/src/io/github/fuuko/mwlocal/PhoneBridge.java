@@ -105,6 +105,14 @@ final class PhoneBridge {
     }
     static JSONObject call(Context c,String id,String name,JSONObject args,AtomicBoolean cancel,
                            Consumer<String> stream,InputStream source,OutputStream target) throws Exception {
+        return call(c,id,name,args,cancel,stream,source,target,null);
+    }
+    interface QuestionHandler {
+        JSONObject ask(JSONObject card,long deadline) throws Exception;
+    }
+    static JSONObject call(Context c,String id,String name,JSONObject args,AtomicBoolean cancel,
+                           Consumer<String> stream,InputStream source,OutputStream target,
+                           QuestionHandler handler) throws Exception {
         if(!name.matches("shell|workspace|list_files|read_file|write_file|search_files|mkdir|upload|download|cli|cliStatus"))
             throw new IOException("未启用该开发工具");
         if((name.equals("cli")||name.equals("cliStatus"))&&!args.getString("kind").matches("codex|claude|qoder"))
@@ -137,6 +145,7 @@ final class PhoneBridge {
                 try{
                     DataInputStream in=new DataInputStream(new BufferedInputStream(socket.getInputStream()));
                     DataOutputStream out=new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+                    long expires=SystemClock.elapsedRealtime()+1000L*Math.min(timeout,args.optInt("timeout",600));
                     send(out,body,body.length);out.flush();
                     for(;;){
                         JSONObject event=new JSONObject(new String(frame(in,MAX_JSON),StandardCharsets.UTF_8));
@@ -144,6 +153,15 @@ final class PhoneBridge {
                         if(event.has("error"))throw new IOException(event.getString("error"));
                         if(event.has("chunk")){
                             if(stream!=null)stream.accept(event.getString("chunk"));
+                        }else if(event.has("question") && handler!=null && "cli".equals(name)
+                                && "claude".equals(args.optString("kind"))){
+                            JSONObject answer=handler.ask(event.getJSONObject("question"),expires);
+                            if(cancel.get() || SystemClock.elapsedRealtime()>=expires)
+                                throw new InterruptedIOException("提问已结束，未发送回答");
+                            byte[] packet=new JSONObject().put("answer",answer==null?JSONObject.NULL:answer)
+                                .toString().getBytes(StandardCharsets.UTF_8);
+                            if(packet.length>256*1024)throw new IOException("回答过长");
+                            send(out,packet,packet.length);out.flush();
                         }else if(event.optBoolean("upload")&&"upload".equals(name)){
                             upload(out,source);out.flush();
                         }else if(event.optBoolean("download")&&"download".equals(name)){

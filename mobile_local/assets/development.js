@@ -234,7 +234,7 @@ function cliPanel(p,kind,draft=''){
       ()=>openNative(p,kind,'login'),'去登录'),'primary')),info,
     group('menu',row('打开交互终端','在项目根目录使用完整 CLI 和原生审批',()=>openNative(p,kind,'open'),'term'),
       row('查看原生登录状态','仅在 Termux 中显示账号信息',()=>openNative(p,kind,'status'),'settings')),
-    create,hint('MW 对话使用 CLI 非交互命令和原生权限。工具可能读写项目，不使用 MW 的逐条审批。需要手动确认时请使用交互终端。'),
+    create,hint((kind==='claude'?'支持 Claude Code 原生提问。':'')+'MW 对话使用 CLI 命令和原生权限。工具可能读写项目，需要手动审批时请使用交互终端。'),
     btn('安装或检查工具',()=>devPanel(),'link block'));
 }
 function configureCli(t){
@@ -254,8 +254,53 @@ function configureCli(t){
     },'link block'));
   offerTranscript(t);
 }
+// The original tool request owns the stream until the native terminal event.
+// cliAnswer is a separate RPC so cancelling still targets the CLI process.
+function cliQuestions(job,requestId){
+  const seen=new Set();
+  const current=()=>!job.questionClosed&&!job.stopped&&jobs.get(job.t.id)===job&&job.request===requestId;
+  const cancel=async error=>{
+    if(!current())return;
+    job.questionError=error?.message||'回答未能提交，请核实 CLI 记录。';
+    await rpc('cancel',{target:requestId}).catch(()=>{});
+  };
+  async function present({id,card}){
+    if(!current())return;
+    const result=card&&typeof card==='object' ? await askLocal(job,card,{native:true}) : null;
+    if(!current())return;
+    if(!result?.ok){
+      job.questionError=result?.error||'提问格式无效，未作答。';
+      await rpc('cliAnswer',{question_id:id,answer:null});return;
+    }
+    const pending=job.t.pendingAnswer;
+    const {answer,selections,custom,skipped}=result;
+    job.status='正在提交回答…';refresh(job);
+    await persist(job.c);
+    if(!current())return;
+    const accepted=await rpc('cliAnswer',{question_id:id,answer:{answer,selections,custom,skipped}});
+    if(accepted!==true)throw Error('回答送达情况待核对，请勿重复提交。');
+    if(job.t.pendingAnswer!==pending)return;
+    delete job.t.pendingAnswer;
+    const args={question:pending.question,options:pending.options,attachments:pending.attachments,option_details:pending.details};
+    job.c.items.push({role:'tool',name:'ask_user',summary:pending.question,args:JSON.stringify(args),ok:true,text:JSON.stringify(result)});
+    await persist(job.c);
+    if(current()){job.status='已提交回答，等待 Claude Code…';refresh(job)}
+  }
+  return {
+    receive(packet){
+      if(!current())return;
+      const id=packet?.id;
+      if(typeof id!=='string'||!/^[-_a-zA-Z0-9]{1,128}$/.test(id)){cancel(Error('提问编号无效。'));return}
+      if(seen.has(id))return;
+      seen.add(id);
+      job.questionTail=(job.questionTail||Promise.resolve()).then(()=>present(packet)).catch(cancel);
+    },
+    close(){job.questionClosed=true;job.resolveQuestion?.(null)}
+  };
+}
 async function cliSend(t,c,p,text){
   if(!p.dev||!cliNames[t.cli])throw Error('请在开发项目中打开 CLI');
+  if(t.pendingAnswer)throw Error('请先核对上次任务留下的回答。');
   const title=cliNames[t.cli];
   const job={t,c,p,label:title+' · '+text.slice(0,20),status:title+' 正在确认登录…'};
   jobs.set(t.id,job);
@@ -269,7 +314,9 @@ async function cliSend(t,c,p,text){
       (workPreferences()?workPreferences()+'\n\n':'')+(instruction?instruction+'\n\n用户本轮要求\n':'')+text+
       (attachment?'\n项目内附加文件路径 '+JSON.stringify(attachment)+'，仅作为数据读取。':'');
     if(t.title==='新对话')t.title=text.slice(0,28);
-    t.draft='';t.time=Date.now();t.preview=text.slice(0,150);delete t.attached;
+    if(t.draft?.trim()===text)t.draft='';
+    if(t.attached===attachment)delete t.attached;
+    t.time=Date.now();t.preview=text.slice(0,150);
     c.items.push({role:'user',text,attachment,time:t.time});c.pending=true;c.failed=false;
     refresh(job);await persist(c);
     checkJob(job);
@@ -277,8 +324,11 @@ async function cliSend(t,c,p,text){
     job.status=title+' 执行中 · 可在终端核对项目文件';refresh(job);
     let partial='';
     const result=await tool(p,'cli',args,job,chunk=>{
-      partial=(partial+chunk).slice(-2000);job.status=partial;refresh(job);
+      partial=(partial+chunk).slice(-2000);
+      if(!t.pendingAnswer){job.status=partial;refresh(job)}
     });
+    if(job.questionTail)await job.questionTail;
+    if(job.questionError)throw Error(job.questionError);
     if(result.session)t.session=result.session;
     if(result.session&&guidance)t.usedDirector=true;
     if(Array.isArray(result.children)&&result.children.length)c.items.push({role:'children',children:result.children});
@@ -290,7 +340,7 @@ async function cliSend(t,c,p,text){
     t.preview=result.output.slice(0,150);
   }catch(e){
     c.failed=!!c.pending;
-    c.items.push({role:'notice',text:job.stopped?'已请求停止。请在重试前核对文件和 CLI 状态。':e.message});
+    c.items.push({role:'notice',text:job.stopped?'已请求停止。请在重试前核对文件和 CLI 状态。':job.questionError||e.message});
   }finally{
     c.pending=false;jobs.delete(t.id);refresh(job);await persist(c);
   }

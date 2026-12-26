@@ -27,6 +27,7 @@ public class MainActivity extends Activity implements Termux.WakeHost {
     private final ExecutorService worker = Executors.newFixedThreadPool(4);
     private final ExecutorService writes = Executors.newSingleThreadExecutor();
     private final Map<Integer,AtomicBoolean> running = new ConcurrentHashMap<>();
+    private final Map<String,CompletableFuture<JSONObject>> cliQuestions = new ConcurrentHashMap<>();
     private WebView view;
     private WebMessagePort channel;
     private volatile boolean closed;
@@ -222,6 +223,21 @@ public class MainActivity extends Activity implements Termux.WakeHost {
             });
         });
     }
+    private JSONObject askCli(int request,JSONObject card,AtomicBoolean flag,long deadline) throws Exception {
+        String key=UUID.randomUUID().toString();
+        CompletableFuture<JSONObject> pendingAnswer=new CompletableFuture<>();
+        cliQuestions.put(key,pendingAnswer);
+        try {
+            reply(request,"question",new JSONObject().put("id",key).put("card",card));
+            while(!closed && !flag.get()) {
+                long remaining=deadline-SystemClock.elapsedRealtime();
+                if(remaining<=0)throw new IOException("本轮已超时，请核对回答后再继续");
+                try{return pendingAnswer.get(Math.min(remaining,250L),TimeUnit.MILLISECONDS);}
+                catch(TimeoutException waiting){ /* Also observe cancellation without blocking the UI. */ }
+            }
+            throw new InterruptedIOException("已停止");
+        } finally {cliQuestions.remove(key);}
+    }
     private void dispatch(String raw) {
         int id;
         JSONObject q;
@@ -231,6 +247,17 @@ public class MainActivity extends Activity implements Termux.WakeHost {
             id=q.getInt("id");
             op=q.getString("op");
         } catch(JSONException e){return;}
+        if ("cliAnswer".equals(op)) {
+            // This dispatch runs on the bundled page's own port. Resolve on
+            // the UI thread so four concurrent waiting tasks cannot deadlock.
+            CompletableFuture<JSONObject> pendingAnswer=cliQuestions.get(q.optString("question_id"));
+            if(!q.has("answer") || (!q.isNull("answer") && q.optJSONObject("answer")==null))
+                reply(id,"error","回答格式无效");
+            else if(pendingAnswer==null || !pendingAnswer.complete(q.optJSONObject("answer")))
+                reply(id,"error","此提问已结束或已回答");
+            else reply(id,"value",true);
+            return;
+        }
         if ("cancel".equals(op)) {
             AtomicBoolean flag=running.get(q.optInt("target"));
             if(flag!=null) flag.set(true);
@@ -403,8 +430,8 @@ public class MainActivity extends Activity implements Termux.WakeHost {
             File temp=File.createTempFile("photo-",".tmp",getCacheDir());
             try{
                 try(OutputStream out=new FileOutputStream(temp)){
-                    PhoneBridge.call(this,q.getString("project"),"download",new JSONObject().put("path",q.getString("path")),
-                            flag,null,null,out);
+                    PhoneBridge.call(this,q.getString("project"),"download",new JSONObject().put("path",q.getString("path"))
+                            .put("questionPreview",q.optBoolean("questionPreview")),flag,null,null,out);
                 }
                 return ImageAttachment.read(getCacheDir(),temp.getName());
             }finally{temp.delete();}
@@ -416,7 +443,8 @@ public class MainActivity extends Activity implements Termux.WakeHost {
                 throw new IOException("普通项目命令仅限手动终端。请在开发项目中让模型运行命令。");
             if("phone_status".equals(name))return Handset.info(this).put("ok",true);
             if(q.optBoolean("dev"))
-                return PhoneBridge.call(this,q.getString("project"),name,args,flag,s->reply(id,"chunk",s),null,null);
+                return PhoneBridge.call(this,q.getString("project"),name,args,flag,s->reply(id,"chunk",s),null,null,
+                        (card,deadline)->askCli(id,card,flag,deadline));
             return LocalTools.run(project(q),name,args,flag,s->reply(id,"chunk",s));
         }
         default: throw new IOException("不支持的操作");

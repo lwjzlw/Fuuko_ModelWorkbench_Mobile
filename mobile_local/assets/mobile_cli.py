@@ -1,4 +1,4 @@
-"""Account CLIs in Termux. Only public answers, session IDs and fixed activity labels leave.
+"""Account CLIs in Termux. Only public answers, filtered questions, session IDs and fixed labels leave.
 
 The caller opens interactive commands in a visible terminal. Do not capture that
 terminal or add a login URL/device code to the workbench protocol.
@@ -117,7 +117,7 @@ def _stop(proc):
     proc.wait(timeout=3)
 
 
-def _run(argv, cwd, data, deadline, cancelled, consume, *, codex_status=False):
+def _run(argv, cwd, data, deadline, cancelled, consume, *, codex_status=False, duplex=False):
     """Drain stdout while writing stdin, with bounded lines and no raw event log."""
     _check(deadline, cancelled)
     with selectors.DefaultSelector() as poll:
@@ -134,6 +134,21 @@ def _run(argv, cwd, data, deadline, cancelled, consume, *, codex_status=False):
             else:
                 write.close()
             pending = memoryview(data)
+
+            def receive(raw):
+                nonlocal pending
+                reply = consume(raw)
+                if not duplex or write.closed:
+                    return
+                if reply:
+                    if len(pending) + len(reply) > _MAX_LINE:
+                        raise _Problem('CLI 回答过长，已停止发送')
+                    if not pending:
+                        poll.register(write, selectors.EVENT_WRITE)
+                    pending = memoryview(bytes(pending) + reply)
+                if consume.finished and not pending:
+                    write.close()
+
             line = bytearray()
             while poll.get_map():
                 _check(deadline, cancelled)
@@ -149,7 +164,8 @@ def _run(argv, cwd, data, deadline, cancelled, consume, *, codex_status=False):
                             continue
                         if not pending:
                             poll.unregister(write)
-                            write.close()
+                            if not duplex or consume.finished:
+                                write.close()
                         continue
                     try:
                         chunk = os.read(key.fd, 65536)
@@ -158,7 +174,9 @@ def _run(argv, cwd, data, deadline, cancelled, consume, *, codex_status=False):
                     if not chunk:
                         poll.unregister(read)
                         if line:
-                            consume(bytes(line))
+                            receive(bytes(line))
+                        if duplex and not pending:
+                            write.close()
                         continue
                     parts = chunk.split(b'\n')
                     for i, part in enumerate(parts):
@@ -166,7 +184,7 @@ def _run(argv, cwd, data, deadline, cancelled, consume, *, codex_status=False):
                         if len(line) > _MAX_LINE:
                             raise _Problem('CLI 返回的单条事件过大，已停止读取')
                         if i < len(parts) - 1:
-                            consume(bytes(line))
+                            receive(bytes(line))
                             line.clear()
             while proc.poll() is None:
                 _check(deadline, cancelled)
@@ -428,15 +446,142 @@ class _Children:
         return False
 
 
+def _frame(message):
+    return (json.dumps(message, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+
+
+def _claude_input(prompt):
+    init = {'type': 'control_request', 'request_id': 'mw-init', 'request': {'subtype': 'initialize'}}
+    user = {'type': 'user', 'message': {'role': 'user', 'content': prompt}, 'parent_tool_use_id': None,
+            'session_id': ''}
+    return _frame(init) + _frame(user)
+
+
+def _question_text(value, limit):
+    if not isinstance(value, str) or len(value) > limit or '\0' in value or _PRIVATE.search(value):
+        raise _Problem('提问含有敏感信息或格式不受支持，已隐藏')
+    return _public(value) if value.strip() else ''
+
+
+def _question_paths(item, cwd=None):
+    files = item.get('attachments', [])
+    refs = list(files[:12]) if isinstance(files, list) else []
+    if isinstance(item.get('preview'), str) and re.fullmatch(r'[^\n<>]{1,1000}\.[a-zA-Z0-9]{1,10}', item['preview']):
+        refs.append(item['preview'])
+    paths = []
+    for ref in refs:
+        path = ref.get('path') if isinstance(ref, dict) else ref
+        if not isinstance(path, str):
+            continue
+        if cwd and path.startswith('/'):
+            root = Path(cwd)
+            for base in (root, Path('/workspace') / root.name):
+                if Path(path).is_relative_to(base):
+                    path = Path(path).relative_to(base).as_posix()
+                    break
+        path = path.removeprefix('./')
+        if (path and len(path) <= 1000 and not path.startswith('/') and not re.search(r'[\x00-\x1f:\\]', path)
+                and not _PRIVATE.search(path) and not any(part.startswith('.') or not part for part in path.split('/'))
+                and path not in paths):
+            paths.append(path)
+    return paths[:12]
+
+
+def _claude_cards(payload, cwd=None):
+    # Only approved display fields can cross into the phone UI. Do not pass
+    # through tool IDs, metadata, native responses, credentials or JSON blobs.
+    rows = payload.get('questions')
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 4:
+        raise _Problem('Claude Code 提问格式无效')
+    cards = {}
+    for item in rows:
+        if (not isinstance(item, dict) or item.get('isSecret') or item.get('is_secret')
+                or any(type(item[k]) is not bool for k in ('multiSelect', 'required', 'allowCustom') if k in item)):
+            raise _Problem('无法在普通提问卡中输入秘密信息或显示未知题型')
+        title = _question_text(item.get('question'), 4000)
+        header = _question_text(item.get('header', ''), 120)
+        options = item.get('options', [])
+        if not title or title in cards or not isinstance(options, list) or len(options) > 4:
+            raise _Problem('Claude Code 题干缺失、重复或选项无效')
+        labels, details = [], []
+        for option in options:
+            if not isinstance(option, dict):
+                raise _Problem('Claude Code 选项格式无效')
+            label = _question_text(option.get('label'), 2000)
+            if not label or label in labels or label != label.strip():
+                raise _Problem('Claude Code 选项缺失、重复或格式无效')
+            labels.append(label)
+            detail = {'description': _question_text(option.get('description', ''), 2000),
+                      'preview': _question_text(option.get('preview', ''), 8000)}
+            paths = _question_paths(option, cwd)
+            if paths:
+                detail['attachments'] = paths
+            details.append(detail)
+        cards[title] = {'question': f'{header} · {title}' if header else title, 'options': labels,
+                        'multi_select': bool(labels and item.get('multiSelect')),
+                        'allow_custom': not labels or item.get('allowCustom', True),
+                        'required': item.get('required', True),
+                        'attachments': _question_paths(item, cwd), 'option_details': details}
+    return cards
+
+
+def _claude_answer(card, reply):
+    if reply is None:
+        raise _Cancelled('已取消回答，本次 CLI 任务已停止')
+    if not isinstance(reply, dict) or reply.get('ok') is False:
+        raise _Problem('提问回答格式无效')
+    labels = reply.get('selections', [])
+    custom = _question_text(reply.get('custom', ''), 20000).strip()
+    skip = reply.get('skipped', False)
+    if (not isinstance(labels, list) or any(not isinstance(x, str) or x not in card['options'] for x in labels)
+            or len(set(labels)) != len(labels) or type(skip) is not bool
+            or (custom and not card['allow_custom']) or (len(labels) + bool(custom) > 1 and not card['multi_select'])):
+        raise _Problem('回答与当前提问的选项不符')
+    if not labels and not custom and not skip:
+        value = _question_text(reply.get('answer', ''), 20000).strip()
+        if value not in card['options'] and not card['allow_custom']:
+            raise _Problem('此题只能选择已有选项')
+    else:
+        value = ', '.join(labels + ([custom] if custom else []))
+    if (skip and (card['required'] or value)) or (not skip and not value) or len(value) > 20000:
+        raise _Problem('请核对必答项和回答长度')
+    return value
+
+
 class _Events:
-    def __init__(self, kind, session, emit):
+    def __init__(self, kind, session, emit, ask=None, cwd=None):
         self.kind, self.emit = kind, emit
+        self.cwd = cwd
+        self.ask, self.handled = ask, set()
         self.session = session if kind == 'qoder' else session.lower()
         self.credits = None
         self.seen = self.finished = self.truncated = False
         self.output = ''
         self.remaining = _MAX_TEXT
         self.children = _Children()
+
+    def _control(self, event):
+        key, request = event.get('request_id'), event.get('request')
+        if not isinstance(key, str) or not 1 <= len(key) <= 256 or not isinstance(request, dict):
+            raise _Problem('Claude Code 请求格式无效')
+        if key in self.handled:
+            return
+        self.handled.add(key)
+        if self.seen:
+            for source in (event, request):
+                if source.get('session_id'):
+                    self._bind(source['session_id'])
+        result = {'behavior': 'deny', 'message': '手机工作台不批准额外工具权限。'}
+        if (self.seen and request.get('subtype') == 'can_use_tool' and request.get('tool_name') == 'AskUserQuestion'
+                and not any(o.get(k) for o in (event, request) for k in ('parent_tool_use_id', 'agent_id'))):
+            payload = request.get('input')
+            if not isinstance(payload, dict):
+                raise _Problem('Claude Code 提问格式无效')
+            cards = _claude_cards(payload, self.cwd)
+            answers = {title: _claude_answer(card, self.ask(card)) for title, card in cards.items()}
+            result = {'behavior': 'allow', 'updatedInput': {'questions': payload['questions'], 'answers': answers}}
+        return _frame({'type': 'control_response', 'response': {
+            'subtype': 'success', 'request_id': key, 'response': result}})
 
     def _bind(self, identity):
         pattern = _QODER_ID if self.kind == 'qoder' else _ID
@@ -465,6 +610,8 @@ class _Events:
         if not isinstance(event, dict) or self.finished:
             return
         tag = event.get('type')
+        if tag == 'control_request' and self.kind == 'claude' and self.ask is not None:
+            return self._control(event)
         if self.kind == 'codex':
             if self.seen and self.children.codex(event, self.session):
                 return
@@ -502,7 +649,7 @@ class _Events:
                 self.finished = True
 
 
-def launch(kind, prompt, session, model, cwd, timeout, emit, cancelled):
+def launch(kind, prompt, session, model, cwd, timeout, emit, cancelled, *, ask=None):
     """Do not retry or silently switch accounts if authentication or resume fails."""
     started = time.monotonic()
     result = dict(ok=False, output='', session='', exitCode=-1, cancelled=False,
@@ -522,9 +669,25 @@ def launch(kind, prompt, session, model, cwd, timeout, emit, cancelled):
         result['session'] = session
         base = _resolve(kind, cwd)
         _authenticated(kind, base, cwd, deadline, cancelled)
-        events = _Events(kind, session, emit)
-        result['exitCode'] = _run(base + _args(kind, session, model), cwd, prompt.encode('utf-8'),
-                                  deadline, cancelled, events)
+        argv = base + _args(kind, session, model)
+        if kind == 'claude' and callable(ask):
+            def checked_ask(card):
+                _check(deadline, cancelled)
+                try:
+                    answer = ask(card)
+                except Exception:
+                    _check(deadline, cancelled)
+                    raise _Problem('手机问答连接已断开，请核对原会话') from None
+                _check(deadline, cancelled)
+                return answer
+
+            argv += ['--input-format', 'stream-json', '--permission-prompts', 'host',
+                     '--permission-prompt-tool', 'stdio']
+            events = _Events(kind, session, emit, checked_ask, cwd=cwd)
+            result['exitCode'] = _run(argv, cwd, _claude_input(prompt), deadline, cancelled, events, duplex=True)
+        else:
+            events = _Events(kind, session, emit)
+            result['exitCode'] = _run(argv, cwd, prompt.encode('utf-8'), deadline, cancelled, events)
         if result['exitCode'] != 0 or not events.finished or not events.seen or not events.output:
             raise _Problem('CLI 未完整结束。请在终端核对会话、登录和项目权限，避免重复执行')
         result.update(ok=True, output=events.output, truncated=events.truncated)

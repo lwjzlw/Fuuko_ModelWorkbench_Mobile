@@ -80,10 +80,12 @@ def workspace(project_id):
     return under(Path.home(), 'MW/projects/'+project_id, True)
 
 
-def reader(src, limit):
+def reader(src, limit, question=False):
     fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
+        if question and info.st_nlink != 1:
+            raise ValueError('提问只允许预览当前项目内的普通文件')
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError('文件不是普通文件或超过大小限制')
         return os.fdopen(fd, 'rb')
@@ -92,8 +94,8 @@ def reader(src, limit):
         raise
 
 
-def contents(src):
-    with reader(src, MAX_FILE) as f:
+def contents(src, question=False):
+    with reader(src, MAX_FILE, question) as f:
         data = f.read(MAX_FILE+1)
     if len(data)>MAX_FILE or b'\0' in data:
         raise ValueError('仅支持不超过 4 MiB 的 UTF-8 文本')
@@ -299,6 +301,24 @@ fi
                 durationMs=int(1000*(time.monotonic()-start)))
 
 
+def ask_cli(sock, card, deadline):
+    # Only the packaged worker reads from this private socket. The Android
+    # bridge serializes one response per question and closes on cancellation.
+    send(sock, question=card)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not select.select([sock], [], [], remaining)[0]:
+        raise TimeoutError('等待回答超时')
+    previous = sock.gettimeout()
+    try:
+        sock.settimeout(max(.01, min(10, deadline - time.monotonic())))
+        row = json.loads(receive(sock, 256 * 1024))
+        if not isinstance(row, dict) or 'answer' not in row:
+            raise ValueError('回答格式无效')
+        return row['answer']
+    finally:
+        sock.settimeout(previous)
+
+
 def operate(sock, q, cli):
     root=workspace(q['project'])
     args=q['args']
@@ -308,8 +328,13 @@ def operate(sock, q, cli):
     if name=='shell':
         return shell(root,args,emit,stopped,q.get('device',{}))
     if name=='cli':
+        seconds = args.get('timeout', 600)
+        if type(seconds) not in (int, float) or not 0 < seconds <= 1800:
+            raise ValueError('CLI 超时时间无效')
+        deadline = time.monotonic() + seconds
+        ask = (lambda card: ask_cli(sock, card, deadline)) if args['kind'] == 'claude' else None
         return cli.launch(args['kind'],args['prompt'],args.get('session',''),args.get('model',''),
-                          str(root),args.get('timeout',600),emit,stopped)
+                          str(root),seconds,emit,stopped,ask=ask)
     if name=='cliStatus':
         return cli.status(args['kind'],str(root))
     if name=='workspace':
@@ -335,7 +360,7 @@ def operate(sock, q, cli):
     elif name=='mkdir':
         under(root,result['path'],True)
     elif name=='read_file':
-        data=contents(path)
+        data=contents(path,args.get('questionPreview') is True)
         result.update(sha256=digest(data),size=len(data),**utf16_page(data.decode(),args.get('offset',0),args.get('limit',65536)))
     elif name=='write_file':
         data=args['content'].encode()
@@ -361,7 +386,7 @@ def operate(sock, q, cli):
                 f.write(chunk)
         result.update(size=total)
     elif name=='download':
-        with reader(path,MAX_TRANSFER) as f:
+        with reader(path,MAX_TRANSFER,args.get('questionPreview') is True) as f:
             send(sock,download=True)
             while True:
                 data=f.read(65536)

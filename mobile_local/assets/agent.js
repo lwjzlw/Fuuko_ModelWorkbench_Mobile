@@ -18,7 +18,18 @@ const toolSpecs=[
   properties:Object.fromEntries(Object.entries(props).map(([k,v])=>[k,typeof v==='string'?{type:'string',description:v}:name==='phone_control'?
     {type:'integer',minimum:0,maximum:100,description:'目标区域百分比，避开屏幕边缘'}:{type:'integer',description:k==='timeout'?'超时秒数，1 至 600':'非负字符数'}]))
 }}}));
-const names={shell:'运行命令',list_files:'浏览目录',read_file:'读取文件',write_file:'写入文件',mkdir:'创建目录',search_files:'搜索内容',add_todo:'添加待办',remember:'追加项目记忆',phone_status:'读取设备、系统、电量、内存和磁盘信息',file_cleanup:'打开文件清理',phone_control:'打开手机操控'};
+toolSpecs.push({type:'function',function:{
+  name:'ask_user',description:'向用户提问并等待回答。options 按顺序列出选项，multi_select 允许多选，allow_custom 默认允许自填，required 默认必答。attachments 可列出本项目内需要预览的图片或文件相对路径。审批仍走原生权限流程。',
+  parameters:{type:'object',additionalProperties:false,required:['question'],properties:{
+    question:{type:'string'},options:{type:'array',items:{type:'string'}},
+    multi_select:{type:'boolean'},allow_custom:{type:'boolean'},required:{type:'boolean'},
+    attachments:{type:'array',items:{type:'string'}},
+    option_details:{type:'array',description:'与 options 顺序对应的说明和纯文本预览，可含项目内相对路径。',items:{
+      type:'object',additionalProperties:false,properties:{description:{type:'string'},preview:{type:'string'}}
+    }}
+  }}
+}});
+const names={ask_user:'提问与回答',shell:'运行命令',list_files:'浏览目录',read_file:'读取文件',write_file:'写入文件',mkdir:'创建目录',search_files:'搜索内容',add_todo:'添加待办',remember:'追加项目记忆',phone_status:'读取设备、系统、电量、内存和磁盘信息',file_cleanup:'打开文件清理',phone_control:'打开手机操控'};
 function conversationSettings(t,modelsOnly=false){
   if(jobs.has(t.id))return toast('请等当前任务结束再修改配置');
   if(t.cli)return configureCli(t);
@@ -32,6 +43,7 @@ function conversationSettings(t,modelsOnly=false){
     if(review.value && !who.value)throw Error('请先选择主模型');
     if(t.title!==title.value.trim()){t.title=title.value.trim()||'新对话';t.fixed=!!title.value.trim()}
     Object.assign(t,{mode:mode.value,provider:who.value,reviewer:review.value,effort:effort.value});
+    snapshotDraft(t,true);
     await persist();go('chat');
   },'primary');
   const models=[field('主模型',who),btn('配置新来源',()=>providerForm(),'link','plus'),
@@ -106,6 +118,7 @@ function renderChat(t,c,progressOnly=false){
       t.draft=prev.text;t.attached=prev.attachment;await persist();go('chat');
     },'link','edit'));
   }
+  if(t.pendingAnswer&&(!job||job.resolveQuestion))main.append(questionCard(t,p,job));
   if(job){
     main.append(el('p','muted',job.status));
     if(job.approve){
@@ -124,6 +137,9 @@ function renderChat(t,c,progressOnly=false){
     }
   }
   if(progressOnly){endScroll();return}
+  const warning=draftSourceIssue(t);
+  const warningNode=el('p','draft-source-warning',warning);
+  if(warning)composer.append(warningNode);
   if(t.attached)composer.append(group('spread',el('small','ellipsis',(isImage(t.attached)?'附加图片 · ':'附加文本 · ')+t.attached),btn('移除',()=>{delete t.attached;saveSoon();go('chat')},'compact')));
   const model=btn(t.cli?cliNames[t.cli]+' · '+(t.cliModel||'默认'):source?source.model+' · '+source.name:'添加模型',
     ()=>t.cli||profiles.length||p.dev?conversationSettings(t,true):providerForm(),'grow','model');
@@ -133,7 +149,7 @@ function renderChat(t,c,progressOnly=false){
     row('手机工具',device.integrated?'权限、文件清理与单次操控':'设备信息',()=>phonePanel(),'settings'))),'iconbtn','plus');
   attach.ariaLabel='添加附件或使用工具';attach.disabled=!!job;
   compose(job?'正在处理，可先写下一条草稿':t.cli?'交给 '+cliNames[t.cli]+' 处理':source?'发消息…':'写下任务或选择模型…',
-    t.draft,v=>{t.draft=/^\/login\s/i.test(v.trimStart())?'/login':v;saveSoon()},text=>job?stopJob(job):sendChat(t,c,p,text),
+    t.draft,v=>{t.draft=/^\/login\s/i.test(v.trimStart())?'/login':v;snapshotDraft(t);if(!t.draft&&!t.attached)warningNode.remove();saveSoon()},text=>job?stopJob(job):sendChat(t,c,p,text),
     [attach,model,directorButton(t)],!!job);
   endScroll();
 }
@@ -154,6 +170,14 @@ function messageView(x){
       part.append(el('p','muted',a.steps.join(' → ')||'没有更多公开步骤'));
       box.append(part);
     }
+    return box;
+  }
+  if(x.role==='tool'&&x.name==='ask_user'&&x.ok){
+    const args=JSON.parse(x.args),result=JSON.parse(x.text);
+    const box=group('local-question history',el('strong','','提问与回答'),el('p','',args.question));
+    localQuestionFiles(box,project(),args.attachments,args.question,...(args.options||[]));
+    if(Array.isArray(args.option_details))for(const d of args.option_details)localQuestionFiles(box,project(),d?.attachments,d?.description,d?.preview);
+    box.append(el('p','',result.skipped?'已跳过':result.answer));
     return box;
   }
   if(x.role==='tool'){
@@ -244,6 +268,8 @@ async function sendChat(t,c,p,raw){
     await persist();go(({new:'chat',sh:'term',files:'files'})[key]||'tasks');return;
   }
   if(t.cli)return cliSend(t,c,p,text);
+  const warning=draftSourceIssue(t);
+  if(warning)throw Error(warning);
   const source=profile(t.provider),second=profile(t.reviewer);
   if(!source)return profiles.length?conversationSettings(t):providerForm();
   if(t.reviewer&&!second)throw Error('请重新选择复核来源');
@@ -268,7 +294,7 @@ async function sendChat(t,c,p,raw){
       budget-=x.text.length;
     }
     while(history.length&&history[0].role!=='user')history.shift();
-    t.draft='';delete t.attached;
+    if(t.draft===raw)t.draft='';if(t.attached===attachment)delete t.attached;
     if(!t.fixed&&t.title==='新对话')t.title=text.slice(0,28);
     t.time=Date.now();t.preview=text.slice(0,150);job.label=t.title;
     c.items.push({role:'user',text,attachment,time:t.time});c.pending=true;c.failed=false;
@@ -334,7 +360,123 @@ async function sendChat(t,c,p,raw){
     c.pending=false;jobs.delete(t.id);refresh(job);await persist(c);
   }
 }
+// Only render paths in this question. Use the existing project-bound image/read_file RPCs on tap.
+function localQuestionFiles(box,p,attachments,...texts){
+  const paths=new Set(Array.isArray(attachments)?attachments:[]);
+  for(const text of texts){
+    if(typeof text!=='string')continue;
+    for(const match of text.matchAll(/(?:^|[\s（(“"'：:「])(?:\x60([^\x60\n]+)\x60|([^\s:：\\()\[\]"'，。？]+?\.[a-zA-Z0-9]{1,10})(?=$|[\s)）“"'，。？、」]))/gu))
+      paths.add(match[1]||match[2]);
+  }
+  for(let path of [...paths].slice(0,20)){
+    if(typeof path!=='string'||path.length>1000||/[:\\\x00-\x1f]/.test(path))continue;
+    path=path.trim().replace(/^\.\//,'');
+    if(path.split('/').some(part=>!part||part.startsWith('.')))continue;
+    if(!/\.[a-zA-Z0-9]{1,10}$/.test(path))continue;
+    box.append(btn((isImage(path)?'看图 · ':'查看 · ')+path,async()=>{
+      if(project()!==p||!box.isConnected)return;
+      if(isImage(path))return openText(p,path,true);
+      const data=await tool(p,'read_file',{path,limit:1048576,questionPreview:true});
+      if(project()===p&&box.isConnected)modal('文件预览',hint(path+(data.truncated?' · 仅预览开头':'')),el('pre','',data.content));
+    },'link local-question-file','doc'));
+  }
+}
+function questionCard(t,p,job){
+  const q=t.pendingAnswer, box=group('local-question',el('strong','',
+    (q.options.length?(q.multi?'多选':'单选'):'自由输入')+(q.optional?' · 可跳过':' · 必答')),el('p','',q.question));
+  if(!job)box.prepend(hint(q.submitting?'上次回答的送达情况待核对。请核实 CLI 记录，避免重复发送。':'上次提问已中断，回答可加入草稿，核对后再发送。'));
+  localQuestionFiles(box,p,q.attachments,q.question);
+  const buttons=[];
+  const custom=input('customAnswer',q.custom,q.options.length?'其他答案…':'输入回答…','area');custom.rows=2;custom.maxLength=20000;
+  function refreshSelection(){
+    for(const [i,b] of buttons.entries())b.setAttribute('aria-pressed',String(q.selected.includes(q.options[i])));
+    submit.disabled=!q.selected.length&&!q.custom.trim();
+    if(q.custom!==custom.value)custom.value=q.custom;
+  }
+  for(const [i,label] of q.options.entries()){
+    const choice=btn(label,()=>{
+      if(q.multi)q.selected=q.options.filter(text=>text===label?!q.selected.includes(text):q.selected.includes(text));
+      else {q.selected=[label];q.custom=''}
+      refreshSelection();saveSoon();
+    },'local-choice');
+    const detail=q.details?.[i];
+    if(detail?.description)choice.append(el('small','',detail.description));
+    if(detail?.preview)choice.append(el('small','',detail.preview));
+    buttons.push(choice);box.append(choice);
+    localQuestionFiles(box,p,detail?.attachments,label,detail?.description,detail?.preview);
+  }
+  if(q.allowCustom){
+    let composing=false;
+    custom.oncompositionstart=()=>composing=true;
+    custom.oncompositionend=custom.onblur=()=>composing=false;
+    custom.onkeydown=guard(async e=>{
+      if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229&&!composing){
+        e.preventDefault();if(!e.repeat)await submitAnswer();
+      }
+    });
+    custom.oninput=()=>{q.custom=custom.value;if(!q.multi&&q.custom.trim())q.selected=[];refreshSelection();saveSoon()};
+    box.append(custom);
+  }
+  async function submitAnswer(skip=false){
+    if(!box.isConnected||t.pendingAnswer!==q||job!==jobs.get(t.id))return;
+    if(skip ? !q.optional : !q.selected.length&&!q.custom.trim())return;
+    const answer=skip?'':[...q.selected,q.custom.trim()].filter(Boolean).join(', ');
+    if(answer.length>20000)throw Error('回答请控制在 20000 字以内。');
+    if(!job){
+      delete t.pendingAnswer;
+      if(!skip)t.draft=[t.draft,q.question+'\n我的回答：'+answer].filter(Boolean).join('\n\n');
+      await persist();go('chat');return;
+    }
+    if(job.resolveQuestion)job.resolveQuestion({ok:true,answer,skipped:skip,selections:skip?[]:q.selected.slice(),custom:skip?'':q.custom.trim()});
+  }
+  function confirmAnswer(skip=false){
+    if(sendProtected&&job)return confirmAction(skip?'跳过此题？':'确认提交回答？','发送保护已开启。',()=>submitAnswer(skip),'确认');
+    return submitAnswer(skip);
+  }
+  const submit=btn(job?'提交回答':'加入草稿',()=>confirmAnswer(),'primary');
+  const actions=group('actions',submit);
+  if(q.optional&&job)actions.prepend(btn('跳过',()=>confirmAnswer(true),'secondary'));
+  if(!job)actions.prepend(btn('丢弃',()=>confirmAction('放弃这道题的回答？','不会更改其他草稿。',async()=>{
+    if(t.pendingAnswer===q){delete t.pendingAnswer;await persist();go('chat')}
+  }),'secondary'));
+  refreshSelection();box.append(actions);
+  return box;
+}
+async function askLocal(job,args,{native=false}={}){
+  const {t}=job,options=args.options??[],files=args.attachments??[];
+  if((args.interaction_kind&&args.interaction_kind!=='question')||args.kind==='permission'||
+     typeof args.question!=='string'||!args.question.trim()||args.question.length>8000||
+     !Array.isArray(options)||options.length>30||new Set(options).size!==options.length||
+     options.some(v=>typeof v!=='string'||!v.trim()||v.length>2000)||!options.length&&args.allow_custom===false||
+     !Array.isArray(files)||files.length>20||files.some(v=>typeof v!=='string'||v.length>1000)||
+     (args.option_details!==undefined&&(!Array.isArray(args.option_details)||args.option_details.length>options.length))||
+     ['multi_select','required','allow_custom'].some(k=>Object.hasOwn(args,k)&&typeof args[k]!=='boolean'))
+    return {ok:false,error:'请提供有效的问题和选项或允许自由输入。'};
+  if(t.pendingAnswer)return {ok:false,error:'还有上次任务的待核对回答。'};
+  const details=options.map((_,i)=>{
+    const row=args.option_details?.[i];
+    return {description:typeof row?.description==='string'?row.description.slice(0,2000):'',
+      preview:typeof row?.preview==='string'?row.preview.slice(0,8000):'',
+      attachments:Array.isArray(row?.attachments)?row.attachments.slice(0,12).map(f=>typeof f==='string'?f:f?.path):[]};
+  });
+  const pending=t.pendingAnswer={question:args.question,options,attachments:files,details,selected:[],custom:'',
+    multi:args.multi_select===true,optional:args.required===false,allowCustom:args.allow_custom!==false};
+  job.status='模型在等你回答';
+  await persist(job.c);checkJob(job);
+  if(native&&job.questionClosed)return null;
+  const reply=await new Promise(resolve=>{
+    job.resolveQuestion=result=>{
+      delete job.resolveQuestion;
+      if(!native)delete t.pendingAnswer;
+      else if(result)pending.submitting=true;
+      resolve(result);
+    };
+    refresh(job);
+  });
+  checkJob(job);return reply;
+}
 async function runModelTool(job,name,args,item){
+  if(name==='ask_user')return askLocal(job,args);
   if(name==='read_file'){
     // Bound the model's page separately from the editor, preserving hash and nextOffset.
     args.limit=Number.isInteger(args.limit)?Math.min(args.limit,24000):24000;
