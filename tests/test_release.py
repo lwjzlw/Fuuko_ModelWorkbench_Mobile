@@ -36,7 +36,30 @@ class MobileReleaseTest(unittest.TestCase):
         self.assertEqual(sum(n.get(attr+'permission') == permission for n in manifest.findall('application/service')), 1)
         control = ET.parse(ANDROID / 'res/xml/phone_control.xml').getroot()
         for field in ('canTakeScreenshot', 'canRetrieveWindowContent'):
-            self.assertEqual(control.get(attr+field), 'false')
+            self.assertEqual(control.get(attr+field), 'true')
+        self.assertIsNone(control.get(attr+'accessibilityEventTypes'))
+        self.assertIsNone(control.get(attr+'accessibilityFlags'))
+        self.assertEqual(control.get(attr+'canRequestFilterKeyEvents','false'), 'false')
+
+    def test_bound_session_transport_and_offline_assets(self):
+        local = ROOT/'mobile_local/src/io/github/fuuko/mwlocal'
+        transport = (local/'SessionTransport.java').read_text('utf8')
+        self.assertIn('new URL(io.github.fuuko.mw.WorkstationHost.sessionBase(host)+path)', transport)
+        self.assertNotIn('https://', transport)
+        self.assertIn('setInstanceFollowRedirects(false)', transport)
+        self.assertIn('request("inbox/"+id,sealed,true)', transport)
+        host = (ANDROID/'src/io/github/fuuko/mw/WorkstationHost.java').read_text('utf8')
+        self.assertIn('if (!load(context)) throw', host)
+        self.assertIn('return origin() + "/mw/"', host)
+        self.assertIn('SessionTransport.freeze(q,project(q),this,flag,vault)', (local/'MainActivity.java').read_text('utf8'))
+        _, assets, _ = build.build_inputs()
+        for name in ('tasks.js', 'session.js'):
+            self.assertIn(name, assets)
+            self.assertIn(name, assets['index.html'].read_text('utf8'))
+        sessions = assets['session.js'].read_text('utf8')
+        self.assertIn("rpc('sessionCommit'", sessions)
+        for blocked in ("rpc('call'", "rpc('copy'", 'sendChat('):
+            self.assertNotIn(blocked, sessions)
 
     def test_standalone(self):
         src, assets, hashes = build.build_inputs()

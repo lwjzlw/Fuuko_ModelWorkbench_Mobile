@@ -11,7 +11,7 @@ import android.widget.EditText;
 import android.widget.Toast;
 
 /** The Mobile UI alone may initiate enrollment. Nothing from an intent or a web page chooses the host. */
-final class WorkstationHost {
+public final class WorkstationHost {
     private static final String KEY = "bound_https_host_v1";
     private static volatile String host;
     private static boolean failed;
@@ -33,6 +33,12 @@ final class WorkstationHost {
         return "https://" + domain;
     }
     static String base() { return origin() + "/mw/"; }
+
+    /** The bundled phone workspace can use only the previously confirmed HTTPS origin. */
+    public static String sessionBase(Context context) throws java.io.IOException {
+        if (!load(context)) throw new java.io.IOException("请先连接自己的 Workstation 站点");
+        return base();
+    }
 
     private static synchronized boolean bind(Activity activity, String domain) {
         SharedPreferences prefs = Alerts.prefs(activity);
@@ -69,7 +75,7 @@ final class WorkstationHost {
             }
             setup.dismiss();
             AlertDialog confirm = new AlertDialog.Builder(activity).setTitle("确认绑定这个站点？")
-                    .setMessage("https://" + name + "/mw/\n\n该站点将提供电脑工作区网页，并在配对后接收连接口令和电脑端对话。请核实域名和站点所有者。绑定后不能改址，清除应用数据会丢失本机记录。")
+                    .setMessage("https://" + name + "/mw/\n\n该站点提供电脑工作区网页，配对后会接收连接口令和电脑端对话。手动迁移时，在线会话包也经过该站点。可选暂存服务只保存加密包。请核实域名和站点所有者。绑定后不能改址，清除应用数据会丢失本机记录。")
                     .setNegativeButton("取消", null).setPositiveButton("绑定并连接", null).show();
             confirm.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
             confirm.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);

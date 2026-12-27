@@ -147,7 +147,9 @@ function draftSourceIssue(t){
   }
   return '';
 }
+let sessionSaving=null;
 function persist(chat){
+  if(sessionSaving)return sessionSaving.catch(()=>{}).then(()=>persist(chat));
   for(const t of index.threads)snapshotDraft(t);
   return rpc('save',{index,chat}).catch(e=>{
   $('toast').hidden=false;toast('保存失败 · '+e.message);throw e;
@@ -281,7 +283,7 @@ function settings(){
   else main.append(hint('支持兼容 API 或手机上的模型服务。'));
   const details=el('details','environment');
   details.append(el('summary','','设备与命令设置'),group('menu',
-    row('Android '+device.android+' · '+device.device,(device.integrated?'MW 工作台 ':'MW 本机 ')+device.version,()=>go('term'),'term'),
+    row('Android '+device.android+' · '+device.device,(device.integrated?'MW Mobile ':'MW 本机 ')+device.version,()=>go('term'),'term'),
     row('命令超时',project().timeout+' 秒 · 本项目',()=>promptText('命令超时（1–600 秒）',project().timeout,async text=>{
       const n=Number(text);if(!Number.isInteger(n)||n<1||n>600)throw Error('请输入 1–600 的整数');
       project().timeout=n;await persist();go('settings')
@@ -517,6 +519,7 @@ function compose(placeholder,value,oninput,send,controls,busy=false){
   if(n.value)n.oninput();
 }
 function stopJob(job){
+  if(job.grant?.task)rpc('endTask',{task:job.grant.task}).catch(()=>{});
   job.stopped=true;job.approve?.(false);job.resolveQuestion?.(null);if(job.request)rpc('cancel',{target:job.request});
   toast('正在停止');
 }
@@ -531,7 +534,7 @@ function renderTerm(p,term){
     main.append(group('terminal',el('div','caption',p.dev?'MW  /  TERMUX':'MW  /  ANDROID SHELL'),el('h2','',device.device),
       el('p','muted',p.dev?'开发项目 · 文件与 CLI 共用当前目录':'在此设备运行，工作目录为当前项目。'),el('div','cmd mono','$  _')),
       hint(p.dev?'每条命令启动独立 Bash。需要交互或登录时点「交互终端」。':'每条命令使用独立的 /system/bin/sh。点上方路径切换目录，多条命令可一起执行。'),
-      hint(p.dev?'Termux 命令能访问其账号文件、获授权的共享存储和网络，只运行你信任的内容。':device.integrated?'手动命令可访问本机文件、获授权的共享存储和电脑连接口令。只运行你信任的命令。模型执行命令请用开发项目。':'命令以 MW 应用身份运行，可以联网并访问其他项目。请先核对粘贴的内容。'));
+      hint(p.dev?'Termux 命令能访问其账号文件、获授权的共享存储和网络，只运行你信任的内容。':device.integrated?'手动命令可访问本机文件、获授权的共享存储和电脑连接口令。只运行你信任的命令。模型可用本项目的只读命令，任意脚本需另行授权 Termux。':'命令以 MW 应用身份运行，可以联网并访问其他项目。请先核对粘贴的内容。'));
     main.append(p.dev?cliMenu(p):row('配置手机开发环境','Python、Git、Node.js 和订阅 CLI',()=>devPanel(),'term'));
   }
   for(const rec of term.items){

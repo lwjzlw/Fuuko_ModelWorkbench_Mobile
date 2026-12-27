@@ -36,14 +36,26 @@ import android.widget.Toast;
 import org.json.JSONObject;
 
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-/** No IPC commands. Each action starts in a foreground native dialog and expires locally. */
+/** No IPC commands. Manual gestures and the native task grant are mutually exclusive. */
 public final class PhoneControl extends AccessibilityService {
     private static volatile PhoneControl service;
     private static final String[] ACTIONS = {"back", "home", "recents", "tap", "swipe"};
     private static final String[] LABELS = {"返回", "回到主屏幕", "最近任务", "点击", "滑动"};
 
     static boolean connected() { return service != null; }
+    boolean available() { return service == this && pending == null && unlocked(this); }
+
+    // Called only by the native grant holder on the Mobile worker pool.
+    static JSONObject runTask(String taskId, String targetPackage, long expiresElapsedRealtime,
+                              boolean allowScreenshot, JSONObject args, AtomicBoolean cancelled) throws Exception {
+        PhoneControl s = service;
+        if (s == null) throw new IllegalStateException("请先在系统无障碍设置启用「MW 手机操控」");
+        return ScreenTask.run(s, taskId, targetPackage, expiresElapsedRealtime, allowScreenshot, args, cancelled);
+    }
+
+    static void endTask(String taskId) { ScreenTask.end(taskId); }
 
     static final class Action {
         final String name, label;
@@ -95,13 +107,14 @@ public final class PhoneControl extends AccessibilityService {
         PhoneControl s = service;
         if (s == null) {
             new AlertDialog.Builder(a).setTitle("手机操控未开启")
-                .setMessage("在系统无障碍设置中选择「MW 单次操控」。开启后，MW 可执行手势和系统导航操作。只在选目标时检查窗口所属应用，不读取屏幕文字或截图。\n\n返回后请重新选择操作。随时可从这里停用。")
+                .setMessage("在系统无障碍设置中选择「MW 手机操控」。手动操作每次预览，任务授权可让模型在指定应用中读取文字和控件、连续操作。允许截图后，目标窗口的图片也会发给模型。\n\n请避开私人内容、支付和登录。返回后重新选择操作，可随时从这里停用。")
                 .setNegativeButton("取消", null).setPositiveButton("无障碍设置", (d, w) -> {
                     try { a.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
                     catch (RuntimeException e) { tip(a, "请手动打开系统无障碍设置"); }
                 }).show();
             return;
         }
+        ScreenTask.stop(s);
         if (s.pending != null) s.clear();
         if (action != null) s.confirm(a, action, true);
         else new AlertDialog.Builder(a).setTitle("手机操控 · 仅一次")
@@ -145,14 +158,18 @@ public final class PhoneControl extends AccessibilityService {
     private long deadline;
 
     @Override public void onServiceConnected() { service = this; }
-    @Override public void onInterrupt() { clear(); }
-    @Override public void onConfigurationChanged(Configuration c) { super.onConfigurationChanged(c); clear(); }
+    @Override public void onInterrupt() { ScreenTask.stop(this); clear(); }
+    @Override public void onConfigurationChanged(Configuration c) {
+        super.onConfigurationChanged(c); ScreenTask.stop(this); clear();
+    }
     @Override public boolean onUnbind(Intent intent) {
+        ScreenTask.stop(this);
         clear();
         if (service == this) service = null;
         return super.onUnbind(intent);
     }
     @Override public void onDestroy() {
+        ScreenTask.stop(this);
         clear();
         if (service == this) service = null;
         super.onDestroy();
@@ -205,6 +222,7 @@ public final class PhoneControl extends AccessibilityService {
     }
 
     private void arm(Action action, boolean suggested) {
+        ScreenTask.stop(this);
         clear();
         pending = action;
         supplied = suggested;
@@ -247,6 +265,7 @@ public final class PhoneControl extends AccessibilityService {
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
+        ScreenTask.observe(this, event);
         if (pending == null || event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
         if (!ready() || preview == null) { clear(); return; }
         String pkg = event.getPackageName() == null ? "" : event.getPackageName().toString();

@@ -13,10 +13,10 @@ const enableTermux=[
 function developmentMenu(){
   return group('menu',row('开发环境','Termux · Codex · Claude Code · Qoder',()=>devPanel(),'term'),
     row('账号登录','检查手机上的 CLI 账号',()=>accountPanel(),'model'),
-    row('手机工具',device.integrated?'权限、文件清理与单次操控':'设备信息',()=>phonePanel(),'settings'));
+    row('手机工具',device.integrated?'任务授权、QQ 扫描与操控':'设备信息',()=>phonePanel(),'settings'));
 }
 function phoneTool(name,args={},job){
-  if(!device.integrated)throw Error('请使用统一版 MW 工作台');
+  if(!device.integrated)throw Error('请使用统一版 MW Mobile');
   return rpc('phoneTool',{name,args},job);
 }
 async function accountPanel(){
@@ -71,8 +71,9 @@ async function phonePanel(previous){
   const power=info.battery,model=info.device;
   const text=(power.percent??'未知')+'% · '+(power.plugged?'已接电源':'未接电源');
   const tools=access?[group('menu',
+    row('QQ 深度清理','自动扫描、去重分析、集中核对',()=>localQqScan(),'files'),
     row('文件清理','自己选择手机目录，再核对文件',()=>phoneTool('file_cleanup'),'files'),
-    row('手机操控',access.control?'已连接 · 按次确认或停用':'未连接 · 查看无障碍设置',()=>phoneTool('phone_control'),'control'),
+    row('手机操控',access.control?'已连接 · 可按任务授权':'未连接 · 查看无障碍设置',()=>phoneTool('phone_control'),'control'),
     row('权限详情',access.termux?'已允许调用 Termux':'未获 Termux 命令权限',()=>accessPanel(),'settings'))]:[];
   modal('手机工具',...tools,group('menu',
     row(model.model,'Android '+model.android+' · '+model.abis.join(' / '),()=>copy(JSON.stringify(model)),'settings',null),
@@ -104,7 +105,7 @@ async function accessPanel(previous){
     row('Termux 命令',s.termux?'已允许 · 可访问终端项目及账号资料':'未授权或服务不可用',()=>devPanel(),'term'),
     row('单次操控',s.control?'服务已连接 · 点此管理':'未连接 · 点此查看说明',()=>phoneTool('phone_control'),'control'),
     row('应用信息','通知'+(s.notifications?'已允许':'未开启'),()=>termuxApp('permission'),'settings')),
-    hint('导入会复制所选文件。清理只看所选目录当前一层，未勾选的文件保持原样。操控需要系统无障碍授权，不读取屏幕文字。'),
+    hint('QQ 扫描只分析可见目录，系统可能隐藏专属文件。连续操控需无障碍授权，截图另选。手动清理限所选目录当前层。'),
     group('actions',btn('返回工具',()=>phonePanel(),'secondary'),btn('刷新权限',()=>accessPanel(),'primary')));
   sheet.firstElementChild.dataset.phonePanel='access';
 }
@@ -146,7 +147,7 @@ async function devPanel(){
     actions.append(btn('打开 Termux',()=>termuxApp(),'secondary'));
     if(!ready)actions.append(btn('允许调用',async()=>{
       const granted=await rpc('termuxPermission');
-      if(!granted)return confirmAction('未获得权限','可在 '+(device.integrated?'MW 工作台':'MW 本机')+' 的系统权限页中，允许「运行 Termux 命令」。',()=>termuxApp('permission'),'系统设置');
+      if(!granted)return confirmAction('未获得权限','可在 '+(device.integrated?'MW Mobile':'MW 本机')+' 的系统权限页中，允许「运行 Termux 命令」。',()=>termuxApp('permission'),'系统设置');
       await devPanel();
     },'primary'));
   }
@@ -307,6 +308,11 @@ async function cliSend(t,c,p,text){
   try{
     const attachment=t.attached;
     if(attachment)await tool(p,'read_file',{path:attachment,limit:1},job).catch(e=>{if(!isImage(attachment))throw e});
+    const attachmentSnapshots=[];
+    if(device.integrated&&attachment){
+      try{attachmentSnapshots.push(await rpc('freeze',{project:p.id,path:attachment},job))}
+      catch(e){checkJob(job);toast('未能保留附件快照，迁移时需要原文件')}
+    }
     const guidance=directorPrompt(t);
     // Resumed CLI threads retain earlier prompts. Retire the previous suggestion once when switched off.
     const instruction=guidance||(t.session&&t.usedDirector?'本会话已关闭总监建议，之前附带的总监模板不再适用。':'');
@@ -317,7 +323,7 @@ async function cliSend(t,c,p,text){
     if(t.draft?.trim()===text)t.draft='';
     if(t.attached===attachment)delete t.attached;
     t.time=Date.now();t.preview=text.slice(0,150);
-    c.items.push({role:'user',text,attachment,time:t.time});c.pending=true;c.failed=false;
+    c.items.push({role:'user',text,attachment,attachmentSnapshots,time:t.time});c.pending=true;c.failed=false;
     refresh(job);await persist(c);
     checkJob(job);
     const args={kind:t.cli,model:t.cliModel||'',prompt,session:t.session||'',timeout:t.timeout||600};

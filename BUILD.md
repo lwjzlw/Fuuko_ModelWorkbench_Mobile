@@ -27,3 +27,11 @@ python -B mobile_remote/android/build.py --signer-sha256 YOUR_CERTIFICATE_SHA256
 ## 目录
 
 `mobile_local` 包含手机本机工作区、项目和开发工具。`mobile_remote/android` 包含应用入口、工作区切换、原生桥和资源。`mobile_remote/web` 仅含 APK 渲染需要的公共资源。电脑端网关与网页在[桌面仓库](https://github.com/lwjzlw/Fuuko_ModelWorkbench)单独维护。
+
+## 1.7.0 联调
+
+先在未绑定的设备上验证 Mobile 启动、本机项目、附件快照和 `/qq` 只读扫描。配置 Workstation 是可选步骤。会话迁移需要 Windows MW 0.7.20 或更新版本以及配套的网关和网页。
+
+手机仅接受用户在原生界面确认的 HTTPS 域名，端口固定为 443。在线会话使用同一个站点的 `/mw/api/session/import` 和 `/mw/api/session/export`。按需在该站点部署独立的 `/mw/inbox/` 收件箱，在 Windows 配置中将 `remote_inbox_host` 设为同一域名。请按[网关说明](https://github.com/lwjzlw/Fuuko_ModelWorkbench/blob/main/mobile_remote/README.md)配置请求体大小、配对验证和存储目录。
+
+用合成会话、附件和未发送草稿分别验证双向迁移、暂存领取和重复导入。检查源记录保留、目标会话唯一、附件一致及未触发模型请求。无障碍测试使用专用测试应用，核对目标窗口、截图授权、停止和跨应用拒绝，结束后恢复设备原有权限。

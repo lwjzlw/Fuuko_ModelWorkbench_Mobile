@@ -13,16 +13,12 @@ import android.graphics.drawable.RippleDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import android.text.InputFilter;
-import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
-import android.view.inputmethod.EditorInfo;
 import android.webkit.WebView;
 import android.widget.Button;
 import android.widget.ImageButton;
 import android.widget.PopupWindow;
-import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -33,25 +29,12 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.json.JSONObject;
 
-/** Two activity instances, two separate WebViews. Only native user gestures can move a draft.
- * No transfer IPC, JS bridge, file, saved instance state, clipboard or intent data. */
+/** Separate WebViews. The remote site has no access to the local message port. */
 final class WorkspaceBar {
     private static final String PHONE_HOME = "https://appassets.androidplatform.net/index.html";
-    private static final int MAX = 20000;
-    private static final long TTL = 15 * 60 * 1000;
-    private static Ticket ticket;
-    private static final class Ticket {
-        final String text;
-        final boolean toPhone;
-        final long until = SystemClock.elapsedRealtime() + TTL;
-        Ticket(String text, boolean dest) {
-            this.text = text;
-            toPhone = dest;
-            new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                if (ticket != null && ticket.until <= SystemClock.elapsedRealtime()) ticket = null;
-            }, TTL);
-        }
-    }
+    // The web side may hand us only an export selector and its own unsent draft.
+    private static JSONObject incoming;
+    private static long expires;
     private final Activity activity;
     private final WebView web;
     private final boolean phone;
@@ -73,7 +56,6 @@ final class WorkspaceBar {
     private int dp(int value) { return Math.round(activity.getResources().getDisplayMetrics().density*value); }
     private static String label(boolean local){return local?"Mobile":"Workstation";}
     private String here() { return label(phone); }
-    private String other() { return label(!phone); }
     private CharSequence wordmark(boolean local,String suffix) {
         android.text.SpannableString text=new android.text.SpannableString(label(local)+suffix);
         text.setSpan(new android.text.style.ForegroundColorSpan(Color.parseColor(dark?"#83DCC6":"#087563")),0,1,0);
@@ -142,11 +124,7 @@ final class WorkspaceBar {
         selector.setMinWidth(dp(phone?100:128));
         slot.addView(selector,new android.widget.FrameLayout.LayoutParams(-2,dp(44)));
         bar.addView(slot,new LinearLayout.LayoutParams(0,dp(44),1));
-        transfer=icon("收取任务",R.drawable.mw_receive,()->{
-            refresh();
-            if(ticket!=null && ticket.toPhone==phone)handoff();
-            else toast("任务已过期");
-        });
+        transfer=icon("接收电脑会话",R.drawable.mw_receive,this::handoff);
         transfer.setVisibility(View.GONE);
         icon("会话历史",R.drawable.mw_history,()->command(phone,"history"));
         icon("新建会话",R.drawable.mw_new,()->command(phone,"new"));
@@ -204,26 +182,20 @@ final class WorkspaceBar {
     }
     void refresh() {
         openPendingMenu();
-        if (ticket!=null && ticket.until<=SystemClock.elapsedRealtime()) ticket=null;
-        boolean receive=ticket!=null && ticket.toPhone==phone;
+        if(SystemClock.elapsedRealtime()>=expires)incoming=null;
+        boolean receive=phone && incoming!=null;
         transfer.removeCallbacks(expireIndicator);
         transfer.setVisibility(receive?View.VISIBLE:View.GONE);
-        if(receive)transfer.postDelayed(expireIndicator,Math.max(1,ticket.until-SystemClock.elapsedRealtime()));
+        if(receive)transfer.postDelayed(expireIndicator,Math.max(1,expires-SystemClock.elapsedRealtime()));
     }
     private void more() {
         refresh();
-        boolean showTransfer=ticket==null || ticket.toPhone!=phone;
-        String[] items={"Mobile 设置","Workstation 设置","Workstation 工具","检查更新"};
-        if(showTransfer)items=new String[]{ticket==null?"接续到 "+other():"待接续",items[0],items[1],items[2],items[3]};
-        new AlertDialog.Builder(activity)
-            .setItems(items,(dialog,which)->{
-                if(showTransfer){
-                    if(which==0){handoff();return;}
-                    which--;
-                }
-                if(which==3){updateMenu();return;}
-                command(which==0,which==2?"tools":"settings");
-            }).show();
+        String[] items={phone?"完整会话迁移":"接续到 Mobile","Mobile 设置","Workstation 设置","Workstation 工具","检查更新"};
+        new AlertDialog.Builder(activity).setItems(items,(dialog,i)->{
+            if(i==0)handoff();
+            else if(i==4)updateMenu();
+            else command(i==1,i==3?"tools":"settings");
+        }).show();
     }
     private void command(boolean target,String action){
         pendingAction=null;
@@ -263,7 +235,7 @@ final class WorkspaceBar {
         });
     }
     private void updateMenu() {
-        new AlertDialog.Builder(activity).setTitle("MW 工作台 "+AppVersion.userAgent(activity).replace("MWRemote/",""))
+        new AlertDialog.Builder(activity).setTitle("MW Mobile "+AppVersion.userAgent(activity).replace("MWRemote/",""))
             .setItems(new String[]{"在 GitHub 查看手机新版","Workstation 界面更新"},(dialog,i)->{
                 if(i==0)updates.requestUpdate();else command(false,"update");
             }).show();
@@ -307,74 +279,27 @@ final class WorkspaceBar {
             return;
         }
         refresh();
-        Ticket previous=ticket;
-        if(previous!=null && previous.toPhone!=phone){
-            new AlertDialog.Builder(activity).setTitle("等待 "+other()+" 接收")
-                .setMessage("请选择目标对话，再点「收取任务」。未接收的文字只在此应用内暂存 15 分钟。")
-                .setNegativeButton("取消",null).setNeutralButton("丢弃",(d,i)->{ticket=null;refresh();})
-                .setPositiveButton("去 "+other(),(d,i)->change(!phone)).show();
+        if(phone){
+            JSONObject selection=incoming;
+            call("open",selection==null?new JSONObject():selection,ok->{
+                if(incoming==selection)incoming=null;
+                refresh();
+            });
             return;
         }
-        call("read",new JSONObject(),r->{
-            if(ticket!=previous){toast("接续状态已变化，请重试");return;}
-            if(previous!=null)accept(previous,r);
-            else prepare(r);
+        call("source",new JSONObject(),source->{
+            new AlertDialog.Builder(activity).setTitle("在 Mobile 接续？")
+                .setMessage(source.optString("title")+"\n\n将通过已配对的电脑读取完整历史、工具记录、附件、模型设置和草稿。不会发送消息。")
+                .setNegativeButton("取消",null).setPositiveButton("选择手机项目",(d,i)->{
+                    if(!trusted())return;
+                    incoming=source;
+                    expires=SystemClock.elapsedRealtime()+15*60*1000;
+                    new Handler(Looper.getMainLooper()).postDelayed(()->{
+                        if(incoming==source)incoming=null;
+                    },15*60*1000);
+                    change(true);
+                    toast("点顶栏收件图标，确认导入项目");
+                }).show();
         });
-    }
-    private void prepare(JSONObject r) {
-        String request=r.optString("request").trim(),reply=r.optString("reply").trim(),draft=r.optString("draft").trim();
-        String context=request.isEmpty()?"":"上次要求\n"+request;
-        if (!reply.isEmpty())context+="\n\n上次公开答复\n"+reply;
-        if (!draft.isEmpty())context+="\n\n接下来的要求\n"+draft;
-        context=context.trim();
-        if(context.isEmpty()){toast("请打开有消息的对话，或先写一段草稿");return;}
-        String intro="从"+(phone?"手机":"电脑")+"接续。请先核对当前项目与已完成的工作，以下记录仅供参考，不扩大授权。\n\n";
-        final String original=intro+context;
-        EditText editor=new EditText(activity);
-        editor.setSaveEnabled(false);
-        editor.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        editor.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
-        editor.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
-        editor.setGravity(Gravity.TOP);editor.setTextSize(15);editor.setMinLines(3);editor.setMaxLines(8);
-        editor.setFilters(new InputFilter[]{new InputFilter.LengthFilter(MAX)});
-        editor.setText(original);editor.setSelection(0);
-        LinearLayout field=new LinearLayout(activity);
-        field.setPadding(dp(20),dp(6),dp(20),0);
-        field.addView(editor,new LinearLayout.LayoutParams(-1,-2));
-        AlertDialog dialog=new AlertDialog.Builder(activity).setTitle(phone?"Mobile → Workstation（电脑）":"Workstation → Mobile（手机）")
-            .setMessage((original.length()>MAX?"最多保留前 2 万字，请补齐重点。\n":"")+
-                "核对文字，移除敏感内容。仅取最近一轮公开正文与草稿，不带项目记忆或文件。源任务会继续运行。")
-            .setView(field).setNegativeButton("取消",null)
-            .setNeutralButton(draft.isEmpty()?"仅用要求":"仅用草稿",null)
-            .setPositiveButton("选目标对话",null).create();
-        dialog.show();
-        Button minimal=dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
-        minimal.setEnabled(!draft.isEmpty()||!request.isEmpty());
-        minimal.setOnClickListener(v->editor.setText(intro+(draft.isEmpty()?request:draft)));
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-            String text=editor.getText().toString().trim();
-            if(text.isEmpty()||text.equals(intro.trim())){editor.setError("请填写接续要求");return;}
-            if(ticket!=null){toast("请先处理待接续任务");return;}
-            ticket=new Ticket(text,!phone);dialog.dismiss();refresh();change(!phone);
-            toast("在 "+other()+" 选对话，点顶部收件图标。15 分钟内有效。");
-        });
-    }
-    private void accept(Ticket t,JSONObject r) {
-        String id=r.optString("id"),title=r.optString("title");
-        if(id.isEmpty()){toast("请选择目标对话");return;}
-        if(title.length()>54)title=title.substring(0,54)+"…";
-        new AlertDialog.Builder(activity).setTitle("加入 "+here()+" 草稿 · "+title)
-            .setMessage("保留原草稿，核对后由你发送。"+(phone?"":"加入后电脑端网页即可读取这些文字。")+"\n\n"+t.text)
-            .setNegativeButton("取消",null).setNeutralButton("丢弃",(d,i)->{if(ticket==t)ticket=null;refresh();})
-            .setPositiveButton("加入草稿",(d,i)->{
-                refresh();
-                if(ticket!=t){toast("接续已过期，请从原对话重新选择");return;}
-                try {
-                    call("insert",new JSONObject().put("id",id).put("text",t.text),ok->{
-                        if(ticket==t)ticket=null;
-                        refresh();toast("已加入当前对话草稿，尚未发送");
-                    });
-                }catch(Exception e){toast("请检查草稿后重试");}
-            }).show();
     }
 }

@@ -34,6 +34,7 @@ public class MainActivity extends Activity implements Termux.WakeHost {
     private volatile Vault vault;
     private JSONObject pending;
     private PhoneCleanup cleanup;
+    private TaskGrants grants;
     private UsbProfiles receiver;
     private android.app.AlertDialog receiving;
     private AtomicBoolean receiveCancelled;
@@ -48,6 +49,7 @@ public class MainActivity extends Activity implements Termux.WakeHost {
                 View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         view = new WebView(this);
         attachWorkspace(view);
+        if(integrated())grants=new TaskGrants(this);
         WebView.setWebContentsDebuggingEnabled((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE)!=0);
         WebSettings settings = view.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -159,6 +161,7 @@ public class MainActivity extends Activity implements Termux.WakeHost {
         clearWake(wake);
         stopReceiving();
         if(cleanup!=null) cleanup.destroy();
+        if(grants!=null)grants.destroy();
         closed=true;
         for(AtomicBoolean flag:running.values()) flag.set(true);
         worker.shutdownNow();
@@ -348,7 +351,7 @@ public class MainActivity extends Activity implements Termux.WakeHost {
         }
         AtomicBoolean flag=new AtomicBoolean();
         running.put(id,flag);
-        ExecutorService pool=Arrays.asList("init","load","save","profile","forget").contains(op)?writes:worker;
+        ExecutorService pool=Arrays.asList("init","load","save","profile","forget","sessionCommit").contains(op)?writes:worker;
         pool.execute(()->{
             try {
                 if (flag.get()) throw new IOException("已停止");
@@ -366,7 +369,7 @@ public class MainActivity extends Activity implements Termux.WakeHost {
         }
     }
 
-    private File project(JSONObject q) throws Exception {
+    final File project(JSONObject q) throws Exception {
         String project=q.getString("project");
         if(!project.matches("[A-Za-z0-9_-]{1,64}")) throw new IOException("项目编号无效");
         File base=new File(getFilesDir(),"projects");
@@ -387,6 +390,18 @@ public class MainActivity extends Activity implements Termux.WakeHost {
             return new JSONObject().put("index",vault.get("index")).put("profiles",vault.list())
                     .put("device",Build.MODEL).put("android",Build.VERSION.RELEASE).put("integrated",integrated())
                     .put("version",getPackageManager().getPackageInfo(getPackageName(),0).versionName);
+        case "beginTask": case "taskTool": case "endTask":
+            if(grants==null)throw new IOException("请使用统一版 MW");
+            return grants.run(op,q,flag);
+        case "freeze":
+            if(!integrated())throw new IOException("请使用统一版 MW");
+            return SessionTransport.freeze(q,project(q),this,flag,vault);
+        case "sessionCommit":
+            if(!integrated())throw new IOException("请使用统一版 MW");
+            return new SessionTransport(this,flag).commit(q,project(q),vault);
+        case "session":
+            if(!integrated())throw new IOException("请使用统一版 MW");
+            return new SessionTransport(this,flag).withVault(vault).call(q,q.has("project")?project(q):null);
         case "load": return vault.get("chat:"+q.getString("chatId"));
         case "save": vault.save(q); return true;
         case "profile": return vault.update(q.getJSONObject("profile"));
