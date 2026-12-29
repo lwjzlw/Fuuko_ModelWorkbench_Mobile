@@ -28,7 +28,9 @@ python -B mobile_remote/android/build.py --signer-sha256 YOUR_CERTIFICATE_SHA256
 
 `mobile_local` 包含手机本机工作区、项目和开发工具。`mobile_remote/android` 包含应用入口、工作区切换、原生桥和资源。`mobile_remote/web` 仅含 APK 渲染需要的公共资源。电脑端网关与网页在[桌面仓库](https://github.com/lwjzlw/Fuuko_ModelWorkbench)单独维护。
 
-## 1.7.0 联调
+## 1.7.1 联调
+
+导入一段包含工具输出的长会话，检查接续时能否保留最近的完整问答。一次选择多张图片，核对主模型与复核模型收到的图片顺序和本次授权范围。
 
 先在未绑定的设备上验证 Mobile 启动、本机项目、附件快照和 `/qq` 只读扫描。配置 Workstation 是可选步骤。会话迁移需要 Windows MW 0.7.20 或更新版本以及配套的网关和网页。
 
